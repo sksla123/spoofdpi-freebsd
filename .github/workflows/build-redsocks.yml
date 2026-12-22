@@ -1,4 +1,4 @@
-name: Build tcp2http relay for FreeBSD
+name: Build SNI tcp2http relay for FreeBSD
 
 on:
   push:
@@ -14,12 +14,12 @@ jobs:
   build-relay:
     runs-on: ubuntu-latest
     steps:
-      - name: Build static FreeBSD tcp2http relay with Go
+      - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
 
-      - name: Compile FreeBSD amd64 binary
+      - name: Compile static FreeBSD amd64 SNI relay
         run: |
           mkdir -p /tmp/tcp2http
           cat <<'GOEOF' > /tmp/tcp2http/main.go
@@ -27,6 +27,8 @@ jobs:
 
           import (
               "bufio"
+              "encoding/binary"
+              "errors"
               "flag"
               "fmt"
               "io"
@@ -36,8 +38,115 @@ jobs:
               "time"
           )
 
-          func handle(client net.Conn, proxyAddr, targetAddr string) {
+          func readClientHelloSNI(conn net.Conn) ([]byte, string, error) {
+              _ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+              defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+              header := make([]byte, 5)
+              if _, err := io.ReadFull(conn, header); err != nil {
+                  return nil, "", err
+              }
+              if header[0] != 0x16 { // TLS Handshake record
+                  return header, "", errors.New("not a TLS handshake record")
+              }
+              recordLen := int(binary.BigEndian.Uint16(header[3:5]))
+              if recordLen > 16384 {
+                  return header, "", errors.New("TLS record too large")
+              }
+              payload := make([]byte, recordLen)
+              if _, err := io.ReadFull(conn, payload); err != nil {
+                  return append(header, payload...), "", err
+              }
+              raw := append(header, payload...)
+              sni, err := parseSNI(payload)
+              return raw, sni, err
+          }
+
+          func parseSNI(data []byte) (string, error) {
+              // Handshake type (1) + length (3)
+              if len(data) < 4 || data[0] != 0x01 {
+                  return "", errors.New("not a ClientHello message")
+              }
+              pos := 4
+              // Client Version (2) + Random (32)
+              if pos+34 > len(data) {
+                  return "", errors.New("truncated ClientHello")
+              }
+              pos += 34
+              // Session ID
+              if pos+1 > len(data) {
+                  return "", errors.New("truncated session ID")
+              }
+              sidLen := int(data[pos])
+              pos += 1 + sidLen
+              // Cipher Suites
+              if pos+2 > len(data) {
+                  return "", errors.New("truncated cipher suites")
+              }
+              csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+              pos += 2 + csLen
+              // Compression Methods
+              if pos+1 > len(data) {
+                  return "", errors.New("truncated compression methods")
+              }
+              cmLen := int(data[pos])
+              pos += 1 + cmLen
+              // Extensions
+              if pos+2 > len(data) {
+                  return "", errors.New("no extensions")
+              }
+              extLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+              pos += 2
+              end := pos + extLen
+              if end > len(data) {
+                  end = len(data)
+              }
+              for pos+4 <= end {
+                  extType := binary.BigEndian.Uint16(data[pos : pos+2])
+                  extDataLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+                  pos += 4
+                  if pos+extDataLen > end {
+                      break
+                  }
+                  if extType == 0x0000 { // server_name extension
+                      ext := data[pos : pos+extDataLen]
+                      if len(ext) < 2 {
+                          return "", errors.New("invalid server_name extension")
+                      }
+                      listLen := int(binary.BigEndian.Uint16(ext[0:2]))
+                      lpos := 2
+                      lend := lpos + listLen
+                      if lend > len(ext) {
+                          lend = len(ext)
+                      }
+                      for lpos+3 <= lend {
+                          nameType := ext[lpos]
+                          nameLen := int(binary.BigEndian.Uint16(ext[lpos+1 : lpos+3]))
+                          lpos += 3
+                          if lpos+nameLen > lend {
+                              break
+                          }
+                          if nameType == 0x00 { // host_name
+                              return string(ext[lpos : lpos+nameLen]), nil
+                          }
+                          lpos += nameLen
+                      }
+                  }
+                  pos += extDataLen
+              }
+              return "", errors.New("SNI not found")
+          }
+
+          func handle(client net.Conn, proxyAddr, fallbackPort string) {
               defer client.Close()
+
+              raw, sni, err := readClientHelloSNI(client)
+              if err != nil {
+                  log.Printf("SNI read error from %s: %v", client.RemoteAddr(), err)
+                  return
+              }
+              targetAddr := net.JoinHostPort(sni, fallbackPort)
+
               proxy, err := net.DialTimeout("tcp", proxyAddr, 10*time.Second)
               if err != nil {
                   log.Printf("dial proxy %s failed: %v", proxyAddr, err)
@@ -47,19 +156,24 @@ jobs:
 
               req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
               if _, err := proxy.Write([]byte(req)); err != nil {
-                  log.Printf("write CONNECT failed: %v", err)
+                  log.Printf("write CONNECT %s failed: %v", targetAddr, err)
                   return
               }
 
               br := bufio.NewReader(proxy)
               resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
               if err != nil {
-                  log.Printf("read proxy response failed: %v", err)
+                  log.Printf("read proxy response for %s failed: %v", targetAddr, err)
                   return
               }
               resp.Body.Close()
               if resp.StatusCode != http.StatusOK {
-                  log.Printf("proxy returned %s", resp.Status)
+                  log.Printf("proxy returned %s for %s", resp.Status, targetAddr)
+                  return
+              }
+
+              if _, err := proxy.Write(raw); err != nil {
+                  log.Printf("replay ClientHello for %s failed: %v", targetAddr, err)
                   return
               }
 
@@ -71,23 +185,23 @@ jobs:
           }
 
           func main() {
-              listen := flag.String("listen", "127.0.0.1:12345", "local listen address")
+              listen := flag.String("listen", "127.0.0.2:443", "local listen address")
               proxy := flag.String("proxy", "127.0.0.1:8080", "HTTP CONNECT proxy address (spoofdpi)")
-              target := flag.String("target", "api.netbird.io:443", "target host:port")
+              port := flag.String("port", "443", "target destination port for SNI host")
               flag.Parse()
 
               ln, err := net.Listen("tcp", *listen)
               if err != nil {
                   log.Fatalf("listen %s failed: %v", *listen, err)
               }
-              log.Printf("relay %s -> %s (CONNECT %s)", *listen, *proxy, *target)
+              log.Printf("SNI relay listening on %s -> %s (port %s)", *listen, *proxy, *port)
               for {
                   c, err := ln.Accept()
                   if err != nil {
                       log.Printf("accept error: %v", err)
                       continue
                   }
-                  go handle(c, *proxy, *target)
+                  go handle(c, *proxy, *port)
               }
           }
           GOEOF
@@ -100,5 +214,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.8.2-freebsd
-          name: SpoofDPI v1.8.2 + tcp2http (FreeBSD amd64)
+          name: SpoofDPI v1.8.2 + SNI tcp2http (FreeBSD amd64)
           files: tcp2http-freebsd
