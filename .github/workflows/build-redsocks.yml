@@ -1,0 +1,36 @@
+name: Build redsocks for FreeBSD
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-redsocks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-redsocks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build redsocks inside FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y git gmake libevent
+          run: |
+            git clone --depth 1 https://github.com/darkk/redsocks.git /tmp/redsocks
+            cd /tmp/redsocks
+            gmake
+            cp redsocks $GITHUB_WORKSPACE/redsocks-freebsd
+            file $GITHUB_WORKSPACE/redsocks-freebsd
+            ls -lh $GITHUB_WORKSPACE/redsocks-freebsd
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.8.2-freebsd
+          name: SpoofDPI v1.8.2 + redsocks (FreeBSD amd64)
+          files: redsocks-freebsd
