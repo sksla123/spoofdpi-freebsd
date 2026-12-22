@@ -14,19 +14,17 @@ jobs:
   build-redsocks:
     runs-on: ubuntu-latest
     steps:
-      - name: Build redsocks inside FreeBSD VM
+      - name: Extract FreeBSD redsocks binary inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
           prepare: |
-            pkg install -y git gmake libevent
+            pkg install -y redsocks
           run: |
-            git clone --depth 1 https://github.com/darkk/redsocks.git /tmp/redsocks
-            cd /tmp/redsocks
-            gmake CC=cc CFLAGS="-g -O2 -std=c99 -I/usr/local/include" LDFLAGS="-L/usr/local/lib" USE_PF=yes
-            cp redsocks $GITHUB_WORKSPACE/redsocks-freebsd
+            cp /usr/local/bin/redsocks $GITHUB_WORKSPACE/redsocks-freebsd
             file $GITHUB_WORKSPACE/redsocks-freebsd
             ls -lh $GITHUB_WORKSPACE/redsocks-freebsd
+            ldd $GITHUB_WORKSPACE/redsocks-freebsd || true
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
