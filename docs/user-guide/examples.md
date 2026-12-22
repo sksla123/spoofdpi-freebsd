@@ -1,0 +1,44 @@
+# Configuration Examples
+
+Example configurations.
+
+## Basic Setup
+
+A minimal configuration that uses DNS over HTTPS (DoH), with the default DPI bypass.
+
+```toml
+[dns]
+mode = "https"
+https-url = "https://dns.google/dns-query"
+```
+
+## Aggressive Bypass
+
+If the default settings are not enough, you can try more aggressive settings. This configuration uses multiple fake packets and disorders the Client Hello.
+
+```toml
+[desync.tls]
+fake-preflight = 5
+fake-preflight-data = [0x16, 0x03, 0x01] # Simple fake Client Hello prefix
+disorder = true
+split-mode = "chunk:1"
+```
+
+## Rule-Based Routing
+
+Route traffic differently based on the domain or IP address.
+
+```toml
+# Bypass DPI for specific blocked site
+[[desync.tls.rules]]
+name = "unblock site"
+match = { domains = ["blocked-site.com"] }
+fake-preflight = 2
+disorder = true
+
+# Use local network directly (no processing)
+[[desync.tls.rules]]
+name = "local bypass"
+match = { cidrs = ["192.168.0.0/16"] }
+skip = true
+```
