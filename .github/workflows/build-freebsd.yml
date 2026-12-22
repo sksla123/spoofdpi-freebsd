@@ -15,19 +15,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Build FreeBSD amd64 binary inside FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
         with:
-          go-version-file: go.mod
-
-      - name: Build FreeBSD amd64 binary
-        env:
-          GOOS: freebsd
-          GOARCH: amd64
-          CGO_ENABLED: 0
-        run: |
-          go build -trimpath -ldflags="-s -w" -o spoofdpi-freebsd ./cmd/spoofdpi
-          file spoofdpi-freebsd
+          usesh: true
+          prepare: |
+            pkg install -y go libpcap
+          run: |
+            export CGO_ENABLED=1
+            go build -trimpath -ldflags="-s -w" -o spoofdpi-freebsd ./cmd/spoofdpi
+            file spoofdpi-freebsd
+            ls -lh spoofdpi-freebsd
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
