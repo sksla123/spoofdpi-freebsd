@@ -1,4 +1,4 @@
-name: Build redsocks for FreeBSD
+name: Build tcp2http relay for FreeBSD
 
 on:
   push:
@@ -11,24 +11,94 @@ permissions:
   contents: write
 
 jobs:
-  build-redsocks:
+  build-relay:
     runs-on: ubuntu-latest
     steps:
-      - name: Extract FreeBSD redsocks binary inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1
+      - name: Build static FreeBSD tcp2http relay with Go
+        uses: actions/setup-go@v5
         with:
-          usesh: true
-          prepare: |
-            pkg install -y redsocks
-          run: |
-            cp /usr/local/bin/redsocks $GITHUB_WORKSPACE/redsocks-freebsd
-            file $GITHUB_WORKSPACE/redsocks-freebsd
-            ls -lh $GITHUB_WORKSPACE/redsocks-freebsd
-            ldd $GITHUB_WORKSPACE/redsocks-freebsd || true
+          go-version: '1.22'
+
+      - name: Compile FreeBSD amd64 binary
+        run: |
+          mkdir -p /tmp/tcp2http
+          cat <<'GOEOF' > /tmp/tcp2http/main.go
+          package main
+
+          import (
+              "bufio"
+              "flag"
+              "fmt"
+              "io"
+              "log"
+              "net"
+              "net/http"
+              "time"
+          )
+
+          func handle(client net.Conn, proxyAddr, targetAddr string) {
+              defer client.Close()
+              proxy, err := net.DialTimeout("tcp", proxyAddr, 10*time.Second)
+              if err != nil {
+                  log.Printf("dial proxy %s failed: %v", proxyAddr, err)
+                  return
+              }
+              defer proxy.Close()
+
+              req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+              if _, err := proxy.Write([]byte(req)); err != nil {
+                  log.Printf("write CONNECT failed: %v", err)
+                  return
+              }
+
+              br := bufio.NewReader(proxy)
+              resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+              if err != nil {
+                  log.Printf("read proxy response failed: %v", err)
+                  return
+              }
+              resp.Body.Close()
+              if resp.StatusCode != http.StatusOK {
+                  log.Printf("proxy returned %s", resp.Status)
+                  return
+              }
+
+              go func() {
+                  _, _ = io.Copy(proxy, client)
+                  _ = proxy.Close()
+              }()
+              _, _ = io.Copy(client, br)
+          }
+
+          func main() {
+              listen := flag.String("listen", "127.0.0.1:12345", "local listen address")
+              proxy := flag.String("proxy", "127.0.0.1:8080", "HTTP CONNECT proxy address (spoofdpi)")
+              target := flag.String("target", "api.netbird.io:443", "target host:port")
+              flag.Parse()
+
+              ln, err := net.Listen("tcp", *listen)
+              if err != nil {
+                  log.Fatalf("listen %s failed: %v", *listen, err)
+              }
+              log.Printf("relay %s -> %s (CONNECT %s)", *listen, *proxy, *target)
+              for {
+                  c, err := ln.Accept()
+                  if err != nil {
+                      log.Printf("accept error: %v", err)
+                      continue
+                  }
+                  go handle(c, *proxy, *target)
+              }
+          }
+          GOEOF
+          cd /tmp/tcp2http
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/tcp2http-freebsd" main.go
+          file "$GITHUB_WORKSPACE/tcp2http-freebsd"
+          ls -lh "$GITHUB_WORKSPACE/tcp2http-freebsd"
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.8.2-freebsd
-          name: SpoofDPI v1.8.2 + redsocks (FreeBSD amd64)
-          files: redsocks-freebsd
+          name: SpoofDPI v1.8.2 + tcp2http (FreeBSD amd64)
+          files: tcp2http-freebsd
