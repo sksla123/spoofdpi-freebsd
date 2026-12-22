@@ -23,7 +23,7 @@ jobs:
           run: |
             git clone --depth 1 https://github.com/darkk/redsocks.git /tmp/redsocks
             cd /tmp/redsocks
-            gmake
+            gmake CC=cc CFLAGS="-g -O2 -std=c99 -I/usr/local/include" LDFLAGS="-L/usr/local/lib" USE_PF=yes
             cp redsocks $GITHUB_WORKSPACE/redsocks-freebsd
             file $GITHUB_WORKSPACE/redsocks-freebsd
             ls -lh $GITHUB_WORKSPACE/redsocks-freebsd
